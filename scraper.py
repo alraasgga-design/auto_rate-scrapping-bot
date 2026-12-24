@@ -194,6 +194,32 @@ def write_row(sh, tab: str, names: list, values: list, today: dt.date, force: bo
     return "새 줄 추가"
 
 
+def open_sheet(cfg):
+    # GitHub Actions는 키 내용(GOOGLE_SERVICE_ACCOUNT_JSON), 내 PC는 키 파일 경로(GOOGLE_SERVICE_ACCOUNT_FILE)를 쓴다
+    if os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
+        gc = gspread.service_account_from_dict(json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]))
+    else:
+        gc = gspread.service_account(filename=os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "service_account.json"))
+    return gc.open_by_key(cfg["spreadsheet_id"])
+
+
+def today_done(sh, cfg, today: dt.date) -> bool:
+    """모든 은행 탭에 오늘 줄이 있고 빈칸이 없으면 True (예비 예약 실행은 수집 없이 끝낸다)."""
+    for b in cfg["banks"].values():
+        try:
+            ws = sh.worksheet(b["tab"])
+        except gspread.WorksheetNotFound:
+            return False
+        dates = ws.col_values(1)
+        if today.isoformat() not in dates:
+            return False
+        row = ws.row_values(dates.index(today.isoformat()) + 1)
+        n = len(b["items"]) + 1
+        if len(row) < n or not all(row[:n]):
+            return False
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--discover", action="store_true")
@@ -203,7 +229,23 @@ def main():
     args = ap.parse_args()
 
     cfg = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8"))
-    today = dt.datetime.now(KST).date()
+    now = dt.datetime.now(KST)
+    today = now.date()
+
+    # GitHub 예약 실행은 몇 시간씩 밀려 자정을 넘기기도 한다. 밀린 예약이 주말 날짜나
+    # 새벽(은행 공시 갱신 전) 날짜로 줄을 만들지 않도록 예약 실행만 걸러낸다. 수동 실행은 그대로.
+    scheduled = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+    if scheduled and not (args.discover or args.dry_run):
+        if today.weekday() >= 5:
+            print(f"{today} 주말이라 예약 실행을 건너뜀 ({now:%H:%M} KST)")
+            return
+        if now.hour < 7:
+            print(f"새벽 {now:%H:%M} KST에 밀려 시작된 예약 실행이라 건너뜀")
+            return
+        sh = open_sheet(cfg)
+        if not args.force and today_done(sh, cfg, today):
+            print(f"{today} 줄이 모든 탭에 빈칸 없이 있어 건너뜀 ({now:%H:%M} KST)")
+            return
 
     results = {}
     for bank, b in cfg["banks"].items():
@@ -219,12 +261,7 @@ def main():
     if args.discover or args.dry_run:
         return
 
-    # GitHub Actions는 키 내용(GOOGLE_SERVICE_ACCOUNT_JSON), 내 PC는 키 파일 경로(GOOGLE_SERVICE_ACCOUNT_FILE)를 쓴다
-    if os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
-        gc = gspread.service_account_from_dict(json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]))
-    else:
-        gc = gspread.service_account(filename=os.environ.get("GOOGLE_SERVICE_ACCOUNT_FILE", "service_account.json"))
-    sh = gc.open_by_key(cfg["spreadsheet_id"])
+    sh = open_sheet(cfg)
     for bank, values in results.items():
         items = cfg["banks"][bank]["items"]
         missing = [it["name"] for col, it in items.items() if values[col] is None]
